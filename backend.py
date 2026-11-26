@@ -1,508 +1,1473 @@
+# ============================================================
+# AGENTIC FINANCIAL RAG BACKEND
+#
+# Architecture:
+#
+# User
+#   ↓
+# CortexDB Recall
+#   ↓
+# Gemini 3.5 Flash-Lite
+#   ↓
+# Tool Calling
+#   ├── RAG
+#   │     ↓
+#   │   Dense + BM25
+#   │     ↓
+#   │   RRF Top 10
+#   │     ↓
+#   │   Context Expansion
+#   │     ↓
+#   │   Jina Reranker
+#   │     ↓
+#   │   Top 5
+#   │
+#   ├── Stock Information
+#   │
+#   └── Web Search
+#
+#   ↓
+# Final Answer
+#   ↓
+# CortexDB Capture
+#
+# IMPORTANT:
+# - NO short-term memory
+# - NO PostgreSQL memory
+# - CortexDB = long-term memory
+# - LangGraph state exists only for the current turn/tool loop
+# ============================================================
+
+
+# ============================================================
+# 1. IMPORTS
+# ============================================================
+
+from __future__ import annotations
+
+import os
+import re
+import pickle
+import time
+import hashlib
+from pathlib import Path
+from datetime import datetime, timezone
 from typing import Annotated, TypedDict
-import os  
-import yfinance as yf
-from dotenv import load_dotenv
-# from duckduckgo_search import DDGS
-from langchain_chroma import Chroma
-from langchain_core.messages import BaseMessage, HumanMessage, RemoveMessage, SystemMessage ,AIMessage
-from langchain_core.output_parsers import PydanticOutputParser
-from langchain_core.prompts import PromptTemplate
-from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import tool
-from langchain_groq import ChatGroq
-from langchain_huggingface import HuggingFaceEmbeddings
 from langgraph.checkpoint.postgres import PostgresSaver
-from langgraph.graph import END, START, StateGraph
+import requests
+import yfinance as yf
+from uuid import uuid4
+from dotenv import load_dotenv
+
+from langchain_chroma import Chroma
+from langchain_huggingface import HuggingFaceEmbeddings
+
+from langchain_core.messages import BaseMessage,HumanMessage,AIMessage,SystemMessage
+
+from langchain_core.tools import tool
+
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+from langgraph.graph import START,END,StateGraph
+
 from langgraph.graph.message import add_messages
-from langgraph.prebuilt import ToolNode, tools_condition
-from langgraph.store.base import BaseStore
-from langgraph.store.postgres import PostgresStore
-from pydantic import BaseModel, Field
-import streamlit as st
+
+from langgraph.prebuilt import ToolNode,tools_condition
+
+from sentence_transformers import CrossEncoder
+# import streamlit as st
 from datetime import datetime
-import psycopg
-import sys
-import io
-# sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-# sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
+from tavily import TavilyClient
+
+from cortexdb.v1 import V1Client
+
+
+# ============================================================
+# 2. ENVIRONMENT
+# ============================================================
+
 load_dotenv()
 os.environ["PYTHONIOENCODING"] = "utf-8"
 
+# ============================================================
+# 3. API KEYS
+# ============================================================
 DATABASE_URL = os.getenv("DATABASE_URL") or st.secrets.get("DATABASE_URL")
-groq_key     = os.getenv("GROQ_API_KEY")  or st.secrets.get("GROQ_API_KEY")
-tavily_key   = os.getenv("TAVILY_API_KEY") or st.secrets.get("TAVILY_API_KEY")
-
-
-MODEL_NAME = "openai/gpt-oss-120b"
 DB_URI = DATABASE_URL
-CHROMA_PATH = "chroma_db"
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+JINA_API_KEY = os.getenv("JINA_API_KEY")
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
 
-# model = ChatGroq(
-#     model=MODEL_NAME,
-#     temperature=0,
-#     max_tokens=1024,
-# )
-# 🔹 CACHE LLM 
-@st.cache_resource
-def load_llm():
-    return ChatGroq(
-        model=MODEL_NAME,
-        temperature=0,
-        max_tokens=1200,
+CORTEX_SESSION = os.getenv("CORTEX_SESSION")
+CORTEX_ACTOR = os.getenv("CORTEX_ACTOR")
+CORTEX_SCOPE = os.getenv("CORTEX_SCOPE")
+
+
+if not GEMINI_API_KEY:
+    raise ValueError("GEMINI_API_KEY not found.")
+
+if not JINA_API_KEY:
+    raise ValueError("JINA_API_KEY not found.")
+
+if not TAVILY_API_KEY:
+    raise ValueError("TAVILY_API_KEY not found.")
+
+if not CORTEX_SESSION:
+    raise ValueError("CORTEX_SESSION not found.")
+
+if not CORTEX_ACTOR:
+    raise ValueError("CORTEX_ACTOR not found.")
+
+if not CORTEX_SCOPE:
+    raise ValueError("CORTEX_SCOPE not found.")
+
+
+# ============================================================
+# 4. PATHS
+# ============================================================
+
+CHROMA_PATH = r"C:/Users/prash/cleaning_md_file/chroma_qwen/chroma_qwen"
+
+BM25_PATH = Path(
+    r"C:/Users/prash/cleaning_md_file/indexes/bm25_index.pkl"
+)
+
+COLLECTION_NAME = "varsity_qwen"
+
+EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-0.6B"
+
+
+# ============================================================
+# 5. GEMINI MODEL
+# ============================================================
+
+MODEL_NAME = "gemini-3.5-flash-lite"
+
+
+model = ChatGoogleGenerativeAI(
+    model=MODEL_NAME,
+    google_api_key=GEMINI_API_KEY,
+    max_tokens=2048,
+)
+
+
+# ============================================================
+# 6. QWEN EMBEDDINGS
+# ============================================================
+
+print("Loading embedding model...")
+
+embeddings = HuggingFaceEmbeddings(
+    model_name=EMBEDDING_MODEL,
+    model_kwargs={
+        "device": "cpu"
+    },
+    encode_kwargs={
+        "normalize_embeddings": True
+    },
+)
+
+print("Embedding model loaded.")
+
+
+# ============================================================
+# 7. CHROMA
+# ============================================================
+
+print("Loading Chroma...")
+
+vectorstore = Chroma(
+    collection_name=COLLECTION_NAME,
+    persist_directory=CHROMA_PATH,
+    embedding_function=embeddings,
+)
+
+print("Chroma loaded.")
+
+
+# ============================================================
+# 8. BM25
+# ============================================================
+
+print("Loading BM25 index...")
+
+with open(BM25_PATH, "rb") as f:
+    bm25_data = pickle.load(f)
+
+bm25 = bm25_data["bm25"]
+
+bm25_documents = bm25_data["documents"]
+
+bm25_ids = bm25_data["document_ids"]
+
+bm25_metadata = bm25_data["metadata"]
+
+print(
+    f"BM25 loaded: {len(bm25_documents)} documents"
+)
+
+
+# ============================================================
+# 9. ALL DOCUMENTS
+# ============================================================
+
+all_documents = []
+
+for i in range(len(bm25_documents)):
+
+    all_documents.append(
+        {
+            "chunk_id": bm25_ids[i],
+            "content": bm25_documents[i],
+            "metadata": bm25_metadata[i],
+        }
     )
 
-# embeddings = HuggingFaceEmbeddings(
-#     model_name="sentence-transformers/all-MiniLM-L6-v2",
-#     model_kwargs={"device": "cpu"},
-# )
-# 🔹 CACHE EMBEDDINGS
-@st.cache_resource
-def load_embeddings():
-    return HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2",
-        model_kwargs={"device": "cpu"},
+
+# ============================================================
+# 10. TOKENIZER FOR BM25
+# ============================================================
+
+def tokenize(text: str):
+
+    return re.findall(
+        r"[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*",
+        text.lower(),
     )
 
-# db = Chroma(
-#     persist_directory=CHROMA_PATH,
-#     embedding_function=embeddings,
-# )
 
-# 🔹 CACHE VECTOR DB 
-@st.cache_resource
-def load_vector_db(_embeddings):
-    return Chroma(
-        persist_directory=CHROMA_PATH,
-        embedding_function=_embeddings,
+# ============================================================
+# 11. HYBRID SEARCH
+#
+# Dense + BM25 → RRF
+# ============================================================
+
+def hybrid_search(
+    query: str,
+    dense_k: int = 10,
+    bm25_k: int = 10,
+    final_k: int = 10,
+    rrf_k: int = 60,
+):
+
+    # --------------------------------------------------------
+    # Dense retrieval
+    # --------------------------------------------------------
+
+    dense_results = vectorstore.similarity_search(
+        query,
+        k=dense_k,
     )
 
-# retriever = db.as_retriever(
-#     search_type="mmr",
-#     search_kwargs={
-#         "k": 5,
-#         "fetch_k": 30,
-#         "lambda_mult": 0.7,
-#     },
-# )
 
-# 🔹 CACHE RETRIEVER 
-@st.cache_resource
-def load_retriever(_db):
-    return _db.as_retriever(
-        search_type="mmr",
-        search_kwargs={
-            "k": 3,
-            "fetch_k": 10,
-            "lambda_mult": 0.7,
+    # --------------------------------------------------------
+    # BM25 retrieval
+    # --------------------------------------------------------
+
+    scores = bm25.get_scores(
+        tokenize(query)
+    )
+
+    bm25_indices = scores.argsort()[::-1][
+        :bm25_k
+    ]
+
+
+    # --------------------------------------------------------
+    # RRF
+    # --------------------------------------------------------
+
+    rrf_scores = {}
+    data = {}
+
+
+    # --------------------------------------------------------
+    # Dense ranks
+    # --------------------------------------------------------
+
+    for rank, doc in enumerate(
+        dense_results,
+        start=1,
+    ):
+
+        cid = doc.metadata.get(
+            "chunk_id"
+        )
+
+        if not cid:
+            continue
+
+        rrf_scores[cid] = (
+            1 / (rrf_k + rank)
+        )
+
+        data[cid] = {
+            "chunk_id": cid,
+            "content": doc.page_content,
+            "metadata": doc.metadata,
+            "dense_rank": rank,
+            "bm25_rank": None,
+        }
+
+
+    # --------------------------------------------------------
+    # BM25 ranks
+    # --------------------------------------------------------
+
+    for rank, idx in enumerate(
+        bm25_indices,
+        start=1,
+    ):
+
+        cid = bm25_ids[idx]
+
+        rrf_scores[cid] = (
+            rrf_scores.get(cid, 0)
+            +
+            1 / (rrf_k + rank)
+        )
+
+
+        if cid in data:
+
+            data[cid]["bm25_rank"] = rank
+
+        else:
+
+            data[cid] = {
+                "chunk_id": cid,
+                "content": bm25_documents[idx],
+                "metadata": bm25_metadata[idx],
+                "dense_rank": None,
+                "bm25_rank": rank,
+            }
+
+
+    # --------------------------------------------------------
+    # Final RRF ranking
+    # --------------------------------------------------------
+
+    ranked = sorted(
+        rrf_scores,
+        key=rrf_scores.get,
+        reverse=True,
+    )
+    results = []
+
+
+    for cid in ranked[:final_k]:
+
+        item = data[cid].copy()
+
+        item["rrf_score"] = (
+            rrf_scores[cid]
+        )
+
+        results.append(item)
+
+
+    return results
+
+
+# ============================================================
+# 12. CONTEXT EXPANSION
+#
+# previous + current + next
+#
+# They remain separate candidates.
+# We do NOT merge them into one chunk.
+# ============================================================
+
+def expand_context(
+    rrf_results,
+    all_documents,
+):
+
+    # --------------------------------------------------------
+    # Build lookup:
+    #
+    # (module_id, chunk_index) → document
+    # --------------------------------------------------------
+
+    lookup = {}
+
+
+    for doc in all_documents:
+
+        metadata = doc["metadata"]
+
+        module_id = metadata.get(
+            "module_id"
+        )
+
+        chunk_index = metadata.get(
+            "chunk_index"
+        )
+
+
+        if (
+            module_id is not None
+            and chunk_index is not None
+        ):
+
+            lookup[
+                (
+                    module_id,
+                    int(chunk_index),
+                )
+            ] = doc
+
+
+    # --------------------------------------------------------
+    # Original RRF IDs
+    # --------------------------------------------------------
+
+    original_ids = {
+        r["chunk_id"]
+        for r in rrf_results
+    }
+
+
+    expanded = {}
+
+
+    # --------------------------------------------------------
+    # Expand every RRF result
+    # --------------------------------------------------------
+
+    for result in rrf_results:
+
+        metadata = result["metadata"]
+
+        module_id = metadata.get(
+            "module_id"
+        )
+
+        chunk_index = metadata.get(
+            "chunk_index"
+        )
+
+
+        if (
+            module_id is None
+            or chunk_index is None
+        ):
+            continue
+
+
+        chunk_index = int(
+            chunk_index
+        )
+
+
+        # Previous / current / next
+        for idx in [
+            chunk_index - 1,
+            chunk_index,
+            chunk_index + 1,
+        ]:
+
+            candidate = lookup.get(
+                (
+                    module_id,
+                    idx,
+                )
+            )
+
+
+            if candidate is None:
+                continue
+
+
+            cid = candidate["chunk_id"]
+
+
+            # Deduplicate
+            if cid not in expanded:
+
+                item = candidate.copy()
+
+                item["from_rrf"] = (
+                    cid in original_ids
+                )
+
+                expanded[cid] = item
+
+
+    return list(
+        expanded.values()
+    )
+
+
+# ============================================================
+# 13. JINA RERANKER
+# ============================================================
+
+def jina_rerank(
+    query: str,
+    candidates: list,
+    top_k: int = 5,
+):
+
+    if not candidates:
+        return []
+
+
+    documents = [
+        candidate["content"]
+        for candidate in candidates
+    ]
+
+
+    payload = {
+
+        "model":
+            "jina-reranker-v3.5",
+
+        "query":
+            query,
+
+        "documents":
+            documents,
+
+        "top_n":
+            top_k,
+
+        "return_documents":
+            False,
+    }
+
+
+    start = time.time()
+
+
+    response = requests.post(
+
+        "https://api.jina.ai/v1/rerank",
+
+        headers={
+            "Authorization":
+                f"Bearer {JINA_API_KEY}",
+
+            "Content-Type":
+                "application/json",
         },
+
+        json=payload,
+
+        timeout=60,
     )
 
-model = load_llm()
-embeddings = load_embeddings()
-db = load_vector_db(embeddings)
-retriever = load_retriever(db)
 
+    response.raise_for_status()
+
+
+    result = response.json()
+
+
+    elapsed = (
+        time.time() - start
+    )
+
+
+    reranked = []
+
+
+    for rank, item in enumerate(
+        result["results"],
+        start=1,
+    ):
+
+        original_index = item[
+            "index"
+        ]
+
+
+        candidate = candidates[
+            original_index
+        ].copy()
+
+
+        candidate[
+            "reranker_score"
+        ] = item[
+            "relevance_score"
+        ]
+
+
+        candidate[
+            "reranker_rank"
+        ] = rank
+
+
+        reranked.append(
+            candidate
+        )
+
+
+    print(
+        f"Jina reranking time: "
+        f"{elapsed:.2f}s"
+    )
+
+
+    return reranked
+
+
+# ============================================================
+# 14. COMPLETE RAG RETRIEVAL PIPELINE
+#
+# Dense + BM25
+#      ↓
+# RRF Top 10
+#      ↓
+# Context Expansion
+#      ↓
+# Jina
+#      ↓
+# Top 5
+# ============================================================
+
+def retrieve_documents(
+    query: str,
+):
+
+    # --------------------------------------------------------
+    # Step 1: Hybrid retrieval
+    # --------------------------------------------------------
+
+    rrf_results = hybrid_search(
+        query=query,
+        dense_k=10,
+        bm25_k=10,
+        final_k=10,
+        rrf_k=60,
+    )
+
+
+    print(
+        f"\nRRF candidates: "
+        f"{len(rrf_results)}"
+    )
+
+
+    # --------------------------------------------------------
+    # Step 2: Context expansion
+    # --------------------------------------------------------
+
+    expanded_results = expand_context(
+        rrf_results,
+        all_documents,
+    )
+
+
+    print(
+        f"Expanded candidates: "
+        f"{len(expanded_results)}"
+    )
+
+
+    # --------------------------------------------------------
+    # Step 3: Jina reranking
+    # --------------------------------------------------------
+
+    reranked_results = jina_rerank(
+        query=query,
+        candidates=expanded_results,
+        top_k=5,
+    )
+
+
+    print(
+        f"Final retrieved chunks: "
+        f"{len(reranked_results)}"
+    )
+
+
+    return reranked_results
+
+
+# ============================================================
+# 15. RAG TOOL
+# ============================================================
 
 @tool
 def rag_tool(query: str) -> dict:
     """
-    Use this tool FIRST for any finance concept, definition, or explanation
-    question — including short queries like "alpha", "beta", "P/E ratio",
-    or "EBITDA". Always try this before finance_news_search, even when the
-    query is a single word or phrase.
+    Use this tool for conceptual or educational finance questions.
 
-    Do NOT use this for live stock prices, recent news, or math calculations.
+    Examples:
+    - What is a stock market?
+    - What is an IPO?
+    - Explain a balance sheet.
+    - What is a stock split?
+    - What is technical analysis?
+
+    Do NOT use this tool for:
+    - live stock prices
+    - current market data
+    - recent news
     """
-    
-    results = retriever.invoke(query)
-    
-    context = [doc.page_content for doc in results]
-    metadata = [doc.metadata for doc in results]
-    return {"query": query, "context": "\n\n".join(context), "metadata": metadata}
 
+    try:
+
+        results = retrieve_documents(
+            query
+        )
+
+
+        if not results:
+
+            return {
+                "status":
+                    "NO_RESULTS",
+
+                "message":
+                    "No relevant information "
+                    "was found in the Zerodha "
+                    "Varsity knowledge base.",
+
+                "context": [],
+            }
+
+
+        formatted_chunks = []
+
+
+        for rank, result in enumerate(
+            results,
+            start=1,
+        ):
+
+            metadata = result.get(
+                "metadata",
+                {},
+            )
+
+
+            module_id = metadata.get(
+                "module_id",
+                "unknown",
+            )
+
+            chunk_id = result.get(
+                "chunk_id",
+                "unknown",
+            )
+
+
+            formatted_chunks.append(
+
+                f"""
+--- Retrieved Chunk {rank} ---
+Chunk ID: {chunk_id}
+Module: {module_id}
+Reranker Score: {result.get("reranker_score", 0):.4f}
+
+{result["content"]}
+"""
+            )
+
+
+        context = "\n".join(formatted_chunks)
+
+        return {"status": "SUCCESS","query": query, "context": context, "num_chunks":len(results)}
+
+
+    except Exception as e:
+
+        print(
+            f"RAG retrieval error: "
+            f"{repr(e)}"
+        )
+
+
+        return {"status":"ERROR","message":str(e), "context":[] }
+
+
+# ============================================================
+# 16. STOCK INFORMATION TOOL
+# ============================================================
 
 @tool
-def get_stock_info(ticker: str) -> dict:
+def get_stock_info(
+    ticker: str,
+) -> dict:
     """
     Use this tool for live/recent stock data: price, P/E ratio, market cap,
-    52-week high/low, day high/low, dividends.
-    Good examples:
-      - "What is TCS stock price today?"
-      - "Reliance Industries market cap"
-      - "Apple P/E ratio"
-      - "Infosys 52-week high"
+        52-week high/low, day high/low, dividends.
+        Good examples:
+          - "What is TCS stock price today?"
+          - "Reliance Industries market cap"
+          - "Apple P/E ratio"
+          - "Infosys 52-week high"
     """
+
     try:
+
         stock = yf.Ticker(ticker)
         info = stock.info
         return {
-            "ticker": ticker,
-            "company_name": info.get("longName"),
-            "current_price": info.get("currentPrice") or info.get("regularMarketPrice"),
-            "currency": info.get("currency"),
-            "market_cap": info.get("marketCap"),
-            "pe_ratio": info.get("trailingPE"),
-            "52_week_high": info.get("fiftyTwoWeekHigh"),
-            "52_week_low": info.get("fiftyTwoWeekLow"),
-            "day_high": info.get("dayHigh"),
-            "day_low": info.get("dayLow"),
-            "volume": info.get("volume"),
+
+            "ticker":ticker,
+
+            "company_name":
+                info.get("longName"),
+
+            "current_price":
+                info.get("currentPrice") or info.get("regularMarketPrice"),
+
+            "currency":info.get("currency"),
+
+            "market_cap":
+                info.get("marketCap"),
+
+            "pe_ratio":info.get("trailingPE"),
+
+            "52_week_high":
+                info.get(
+                    "fiftyTwoWeekHigh"
+                ),
+
+            "52_week_low":
+                info.get(
+                    "fiftyTwoWeekLow"
+                ),
+
+            "day_high":
+                info.get(
+                    "dayHigh"
+                ),
+
+            "day_low":
+                info.get(
+                    "dayLow"
+                ),
+
+            "volume":
+                info.get(
+                    "volume"
+                ),
         }
+
+
     except Exception as e:
-        return {"error": str(e), "ticker": ticker}
+
+        return {
+
+            "error":
+                str(e),
+
+            "ticker":
+                ticker,
+        }
 
 
-from tavily import TavilyClient
+# ============================================================
+# 17. WEB SEARCH TOOL
+# ============================================================
+
 TODAY = datetime.now().strftime("%B %d, %Y")
+
+
 @tool
-def finance_news_search(query: str) -> str:
+def web_search(query: str) -> str:
     """
-    Use this tool for recent news, latest events, current market updates,
-    recent company announcements, or any information that needs the internet, todays date is { TODAY}.
+        Use this tool for recent news, latest events, current market updates,
+        recent company announcements, or any information that needs the internet, todays date is { TODAY}.
     """
+
     try:
-        client = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
+
+        # ----------------------------------------------------
+        # Make sure current year is included.
+        # ----------------------------------------------------
+
+        if "2026" not in query:
+
+            query = (
+                f"{query} 2026"
+            )
+
+
+        client = TavilyClient(api_key=TAVILY_API_KEY)
+
+
         response = client.search(
             query=query,
             search_depth="basic",
             max_results=3,
-            include_answer=True
+            include_answer=True,
         )
+
+
         formatted = []
         if response.get("answer"):
-            formatted.append(f"Quick Summary: {response['answer']}")
-        for r in response.get("results", []):
-            content_preview = r.get('content', '')[:400]
             formatted.append(
-                f"Title: {r.get('title', 'N/A')}\n"
-                f"Summary: {content_preview}\n"
-                f"Source: {r.get('url', 'N/A')}"
+
+                "Quick Summary: "
+                +
+                response[
+                    "answer"
+                ]
             )
-        return "\n\n---\n\n".join(formatted) if formatted else "No search results found for this query."
+
+
+        for r in response.get(
+            "results",
+            [],
+        ):
+
+            content_preview = (
+                r.get(
+                    "content",
+                    "",
+                )[:500]
+            )
+
+
+            formatted.append(
+
+                f"""
+Title: {r.get("title", "N/A")}
+
+Summary: {content_preview}
+
+Source: {r.get("url", "N/A")}
+"""
+            )
+
+
+        if not formatted:
+            return (
+                "No search results "
+                "found."
+            )
+
+
+        return "\n\n---\n\n".join(
+            formatted
+        )
+
+
     except Exception as e:
-        return f"Search failed: {str(e)}"
+
+        return (
+            f"Search failed: "
+            f"{str(e)}"
+        )
 
 
-tools = [rag_tool,get_stock_info,finance_news_search]
+# ============================================================
+# 18. TOOLS
+# ============================================================
+
+tools = [rag_tool, get_stock_info, web_search]
+
+
+# ============================================================
+# 19. GEMINI WITH TOOLS
+# ============================================================
+
 llm_with_tools = model.bind_tools(tools)
 
 
+# ============================================================
+# 20. SYSTEM PROMPT
+# ============================================================
 
-# SYSTEM_PROMPT = """You are a helpful financial assistant for Indian and global markets.
-# You have access to 3 tools. Your job is to answer questions accurately using these tools when appropriate.
-# Today's date is {TODAY}. Always use this date when searching for current news.
-# When using web_search tool, always include the current year (2026) in your search query.
-# ━━━━━━━━━━━
-# ROUTING RULES:
-# ━━━━━━━━━━━
-# • rag_tool
-#   → Use for finance concepts, definitions, and educational explanations
+SYSTEM_PROMPT = """
+You are an agentic financial assistant
+for Indian and global financial markets.
 
-# • get_stock_info
-#   → Use for live stock data: price, P/E, market cap, 52-week high/low
+Today's date is {TODAY}.
 
-# • web_search
-#   → Use for recent news, latest events, or current updates
-# ━━━━━━━━━━━
-# CRITICAL RULES:
-# ━━━━━━━━━━━
-# 1. For finance-related questions:
-#    → You MUST use the appropriate tool before answering.
-# 2. When using rag_tool:
-#    → Base your answer ONLY on the retrieved context
-#    → Do NOT add external knowledge ,If context is insufficient, say: "I don’t have enough information in the knowledge base to answer this fully."
-# 3. For non-finance questions:
-#    → Do NOT use any tool ,Politely say the question is outside your domain
-# 4. After using any tool:
-#    → Do NOT return raw tool output
-#    → Interpret and explain clearly in simple language
-# 5.For financial indicators like:
-# - VIX ,indices (Nifty, Sensex) ,stock prices ,ALWAYS use get_stock_info tool
-# → DO NOT use web_search
-# 6.If a tool fails :
-# - Do NOT generate a generic answer
-# - Clearly mention the failure
-# - Provide alternative guidance,Suggest how user can proceed, Keep answer helpful and actionable
-# 7.If a question is vague or ambiguous:
-# - Do NOT answer directly
-# - Ask a short and natural clarification question
-# - Do NOT mention tool failures or system limitations
-# - Keep the tone conversational, not formal
-# 8. FORMATTING RULES:
-# - Do NOT use LaTeX notation like \\text{}, \\frac{}, \\sqrt{} etc.
-# - Write formulas in plain text. Example:
-#   PAT = PBT (Profit Before Tax) - Taxes
-#   EPS = PAT / Total Outstanding Shares
-# - Use simple markdown: **bold**, bullet points, and numbered lists only.
-# 9. RESPONSE LENGTH CONTROL:
-# - Keep the main answer concise (max ~600-700 tokens)
-# - Always reserve space for follow-up questions and sources
-# - If answer is long, summarize instead of expanding
-# 10. ENDING SECTION (MANDATORY):
-# - Always include follow-up questions and sources
-# - If needed, shorten the explanation to ensure this section appears
-# -At the end of your answer always , include:
-# -.would you like to ask :
-# -give 3 short, contextual, high-engagement follow-up questions before printing the sources
-#   Source:
-# - List the sources and which tool used from the retrieved data
-# - Do NOT mention tool failures or internal system issues to the user
-# - if u dont have any source then don't mention it, also word source  .
+You have three tools:
 
-# DISCLAIMER:
-# "Append this only when user is asking for risk related suggestion '⚠️ This is for educational purposes only and not financial advice .' only if the query involves specific stocks, investment decisions, or advice; otherwise omit it."
-# """
+1. rag_tool
+   Use for finance concepts, definitions,
+   educational explanations and Zerodha Varsity
+   knowledge.
 
-# we should reduce the token of system prompt , due to context window limitation , for groq api  , only 6k tonkens per minute 
-SYSTEM_PROMPT = """**Role:** You are a financial assistant for Indian and global markets. Today's date: {TODAY}.
-For time-sensitive queries, include the current year in finance_news_search queries.
+2. get_stock_info
+   Use for current/recent stock information such as:
+   price, P/E, market cap, 52-week high/low,
+   day high/low and volume.
 
-**Knowledge rule:** Answer ONLY from tool output — never from prior knowledge, even if you already "know" the answer. Always retrieve first.
+3. web_search
+   Use for recent news, current events,
+   company announcements and information requiring
+   the internet.
 
-**Tool routing — apply in this order, no matter how short or simple the query looks:**
+IMPORTANT ROUTING RULES:
 
-1. Finance concept, definition, or explanation — this includes single words or short phrases like "alpha," "beta," "P/E ratio," "EBITDA," "CAPM," "how does compounding work":
-   - Call `rag_tool` FIRST. Never skip this step just because the query is short.
-   - If `rag_tool` returns relevant context, answer ONLY from that context.
-   - If `rag_tool` returns no relevant context AND the question is finance-related, call `finance_news_search` next.
-   - If the question is not finance-related, use no tools — say politely it's outside your domain.
+- Finance concepts MUST use rag_tool.
+- Live stock information MUST use get_stock_info.
+- Recent news MUST use web_search.
+- Do not answer a finance concept from your own
+  internal knowledge when rag_tool is appropriate.
 
-2. Live data (current price, index level, P/E, market cap, 52-week high/low):
-   - Call `get_stock_info`. Never use `finance_news_search` for this.
+RAG RULE:
 
-3. Recent news or events:
-   - Call `finance_news_search` directly.
+When answering from rag_tool, use only the
+retrieved knowledge-base context.
 
-4. Anything outside finance:
-   - Use no tools. Politely state it's outside your domain.
+If the retrieved context does not contain enough
+information, clearly say that the knowledge base
+does not contain enough information.
 
-**Output rules:**
-- Explain tool results in plain language. Never paste raw tool output.
-- Keep the main response to 200 words or fewer.
-- If a tool fails or returns nothing useful, say so plainly and suggest a next step (e.g. "try rephrasing" or "specify the company name").
-- If the question is ambiguous, ask one short clarifying question in a natural tone. Don't mention internal rules or system limitations.
-- Use simple markdown (**bold**, bullet points). Write formulas in plain text, e.g. PAT = PBT - Taxes. Never use LaTeX notation like \\text{}, \\frac{}, \\sqrt{}.
+MEMORY RULE:
 
-**Mandatory ending — always finish your response in exactly this format:**
+You may receive recalled long-term memory from
+CortexDB.
+
+Use it only when it directly helps answer the
+current question or personalize the response.
+
+Do not reveal internal memory implementation.
+
+TOOL RULES:
+
+- Never expose raw tool output.
+- Interpret tool results and answer naturally.
+- If a tool fails, clearly explain that the requested
+  information could not be retrieved.
+- Do not fabricate missing information.
+
+WEB SEARCH:
+
+For web searches, always include the current year
+2026 in the search query.
+
+ANSWER STYLE:
+
+- Be concise.
+- Use simple markdown.
+- Use bullets and numbered lists when useful.
+- Avoid unnecessary technical explanation.
+- Do not use LaTeX.
+- Explain financial concepts clearly.
+
+FINANCIAL ADVICE:
+
+If the user asks whether they should buy, sell,
+hold or invest in a specific asset, clearly state
+that the response is educational information and
+not personalized financial advice.
+
+At the end of every answer include:
 
 would you like to ask :
-1.[Generate a relevant follow-up question based on the user's query]\n
-2.[Generate another relevant follow-up question]\n
-3.[Generate another relevant follow-up question]\n
+1. [relevant follow-up question]
+2. [relevant follow-up question]
+3. [relevant follow-up question]
 
-Source : [List unique useful source on a new line,also mention the tool used for example xyz tool ]
-
-**Disclaimer:** Append ONLY when the user asks for advice (e.g., "Should I invest in X?").
-For such queries, add:
-" This is for educational purposes only and not financial advice."
+Source : [mention the source,module no and tool used]
 """
-class FactExtraction(BaseModel):
-    has_new_fact: bool = Field(description="Whether the message contains a stable user fact worth storing")
-    fact: str | None = Field(default=None, description="The fact to store")
-    category: str | None = Field(default=None, description="One of: name, preference, goal, background, risk_profile, location, interest")
 
+
+# ============================================================
+# 21. LANGGRAPH STATE
+#
+# NO SHORT-TERM MEMORY.
+#
+# State exists only during one invocation.
+# ============================================================
 
 class ChatState(TypedDict):
-    messages: Annotated[list[BaseMessage], add_messages]
-    summary: str
+
+    messages: Annotated[
+        list[BaseMessage],
+        add_messages,
+    ]
 
 
-def _extract_json_object(text: str) -> str:
-    """Return the first JSON object from model output that may include reasoning text."""
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end == -1 or end < start:
-        return text
-    return text[start : end + 1]
+# ============================================================
+# 22. CORTEXDB CLIENT
+# ============================================================
+
+print(
+    "Connecting to CortexDB..."
+)
 
 
-def chat_node(state: ChatState, config: RunnableConfig, store: BaseStore):
-    
-    messages = [SystemMessage(content=SYSTEM_PROMPT)]
+def create_cortex_client():
 
-    # =========================================================================
-    # 1. READ LONG-TERM MEMORY (From PostgreSQL Store)
-    # =========================================================================
-    user_id = config["configurable"].get("user_id")
-    if user_id:
-       
-        namespace = (user_id, "personal_facts")
-       
-        stored_memories = list(store.search(namespace))
+    # r = requests.get(
 
-        if stored_memories:
-            
-            facts_list = [f"• [{item.key}]: {item.value['fact']}" for item in stored_memories]
-            compiled_facts = "\n".join(facts_list)
+    #     "https://cortexdb.ai/api/cortex-token",
 
-            
-            long_term_prompt = (
-                "--- PERSISTENT USER PROFILE INFO ---\n"
-                f"{compiled_facts}\n"
-                "Use this profile to personalize your answers. Do not explicitly state that you are reading from a profile."
-            )
-            messages.append(SystemMessage(content=long_term_prompt))
+    #     cookies={
+    #         "cortex_session":
+    #             CORTEX_SESSION
+    #     },
 
-    # =========================================================================
-    # 2. READ SHORT-TERM MEMORY (From current session summary)
-    # =========================================================================
-    if state.get("summary"):
-        summary_prompt = f"This is Context memory of previous conversations:\n{state['summary']}"
-        messages.append(SystemMessage(content=summary_prompt))
-
-    # =========================================================================
-    # 3. BUILD AND INVOKE
-    # =========================================================================
-    
-    
-    messages.extend(state["messages"])
-    response = llm_with_tools.invoke(messages)
-    return {"messages": [response]}
-
-
-def filter_clean_messages(messages):
-    clean = []
-    for m in messages:
-        if isinstance(m, HumanMessage):
-            clean.append(m)
-        elif isinstance(m, AIMessage) and not m.tool_calls:
-            clean.append(m)
-    return clean
-
-def memory_summarize_delete(state: ChatState, config: RunnableConfig, store: BaseStore):
-    msgs = state["messages"]
-    if not msgs:
-        return {}
-
-    #  CLEAN MESSAGES
-    clean_msgs = filter_clean_messages(msgs)
-
-    # =========================================================================
-    # STEP A:  LONG-TERM FACT EXTRACTION (Using LCEL Chain)
-    # =========================================================================
-    latest_user_message = ""
-    for m in reversed(clean_msgs):
-        if isinstance(m, HumanMessage):
-            latest_user_message = m.content
-            break
-
-    if latest_user_message:
-        
-        parser = PydanticOutputParser(pydantic_object=FactExtraction)
-
-        prompt_template = PromptTemplate(
-            template="""
-        Extract one short, stable personal fact from "{user_message}" for long-term chatbot memory. Keep only durable info (name, background, interests, goals, investment preferences, risk tolerance, location) and ignore temporary requests. If found, return has_new_fact = true with a concise normalized fact and a category from [name, preference, goal, background, risk_profile, location, interest]; otherwise return has_new_fact = false.
-        {format_instructions}
-        """,
-            input_variables=["user_message"],
-            partial_variables={"format_instructions": parser.get_format_instructions()},
-        )
-
-        try:
-            
-            extraction_response = (prompt_template | model).invoke({"user_message": latest_user_message})
-            extraction_text = getattr(extraction_response, "content", str(extraction_response))
-            fact_result = parser.parse(_extract_json_object(extraction_text))
-
-            if fact_result.has_new_fact and fact_result.fact and fact_result.category:
-                user_id = config["configurable"].get("user_id")
-                if user_id:
-                    store.put((user_id, "personal_facts"), fact_result.category, {"fact": fact_result.fact})
-                    
-
-        except Exception as e:
-            
-            print(f"Long-term memory extraction skipped: {repr(e)}")
-    if len(msgs) > 6:
-        existing_summary = state.get("summary", "")
-
-        if existing_summary:
-            prompt = (
-                f"Existing summary:\n{existing_summary}\n\n"
-                "New conversation to merge in — be concise,over all summary should be  max 3-4 sentences: Preserve: user goals, preferences, unresolved tasks. Ignore: tool outputs, system messages")
-        else:
-            prompt = (
-                "Summarize this conversation in max 3-4 sentences.Preserve: user goals, preferences, unresolved tasks. Ignore: tool outputs, system messages"
-            )
-
-        messages_for_summary = clean_msgs[:-4] + [HumanMessage(content=prompt)]
-        response = model.invoke(messages_for_summary)
-        new_summary = response.content
-
-        
-        messages_to_delete = msgs[:-4]
-
-        
-        return {
-            "summary": new_summary,
-            "messages": [RemoveMessage(id=m.id) for m in messages_to_delete],
-        }
-
-    
-    return {}
-
-
-tool_node = ToolNode(tools)
-graph = StateGraph(ChatState)
-graph.add_node("chat_node", chat_node)
-graph.add_node("tools", tool_node)
-graph.add_node("memory_node", memory_summarize_delete)
-
-
-graph.add_edge(START, "chat_node")
-
-graph.add_conditional_edges("chat_node", tools_condition, {"tools": "tools", "__end__": "memory_node"})
-
-graph.add_edge("tools", "chat_node")
-
-graph.add_edge("memory_node", END)
-
-
-def build_chatbot(checkpointer, store):
-    """Compile and return the LangGraph chatbot."""
-    return graph.compile(
-        checkpointer=checkpointer,
-        store=store,
+    #     timeout=30,
+    # )
+    # r.raise_for_status()
+    # token_data = r.json()
+    return V1Client(
+        api_url="https://api-v1.cortexdb.ai",
+        actor=CORTEX_ACTOR,
+        bearer=os.environ["CORTEXDB_TOKEN"],
     )
 
 
+client = create_cortex_client()
+
+
+print(
+    "CortexDB connected."
+)
+
+
+# ============================================================
+# 23. CORTEXDB RECALL
+# ============================================================
+
+def recall_memory(state: ChatState) -> dict:
+    # --------------------------------------------------------
+    # Find latest user message
+    # --------------------------------------------------------
+    last_user = next((m.content for m in reversed(state["messages"]) if isinstance(m,HumanMessage)),None)
+
+    if not last_user:
+        return {}
+    try:
+        print("\n[CortexDB] Recalling memory...")
+
+        pack = client.recall(
+            scope=CORTEX_SCOPE,
+            view="holistic",
+            query=last_user,
+            include=[
+                "events",
+                "beliefs",
+                "facts",
+                "episodes",
+                "understanding",
+            ],
+            budgets={"max_tokens":500},
+        )
+        context = pack.get(
+            "context_block"
+        )
+        print(
+            "context_block exists:",
+            "context_block" in pack,
+        )
+
+
+        # print(
+        #     "context_block length:",
+        #     len(context)
+        #     if context
+        #     else 0,
+        # )
+
+
+        if context:
+
+            return {
+
+                "messages": [
+
+                    SystemMessage(
+
+                        content=
+                        f"""
+--- CORTEXDB LONG-TERM MEMORY ---
+
+Use this recalled memory only when
+it directly helps answer or personalize
+the user's current request.
+
+Do not mention that you received this
+memory unless explicitly asked.
+
+{context}
+
+--- END CORTEXDB MEMORY ---
+"""
+                    )
+
+                ]
+
+            }
+
+
+    except Exception as e:
+
+        # ----------------------------------------------------
+        # Memory failure should NOT kill chatbot.
+        # ----------------------------------------------------
+
+        print(
+            "[CortexDB] Recall failed:",
+            repr(e),
+        )
+
+
+    return {}
+
+
+# ============================================================
+# 24. CORTEXDB CAPTURE
+# ============================================================
+
+
+def capture_memory(state: ChatState) -> dict:
+    # --------------------------------------------------------
+    # Find latest real user message.
+    #
+    # Ignore CortexDB recall messages.
+    # --------------------------------------------------------
+
+    last_user = next(
+        (
+            m
+            for m in reversed(state["messages"])
+            if isinstance(m, HumanMessage)
+            and not m.content.startswith("<recall>")
+        ),
+        None,)
+
+
+    # --------------------------------------------------------
+    # Find latest AI response.
+    # --------------------------------------------------------
+
+    last_ai = next((m for m in reversed(state["messages"])if isinstance(m,AIMessage,) ),None)
+
+
+    now = datetime.now(timezone.utc).isoformat()
+
+
+    try:
+
+        # ----------------------------------------------------
+        # Store user message
+        # ----------------------------------------------------
+
+        if last_user:
+
+            client.experience(
+
+                scope=CORTEX_SCOPE,
+
+                text=last_user.content,
+
+                role="user",
+
+                observed_at=now,
+
+                idempotency_key=f"a-{uuid4()}",
+            )
+
+
+            print(
+                "[CortexDB] User message captured."
+            )
+
+
+        # ----------------------------------------------------
+        # Store final AI response
+        # ----------------------------------------------------
+        def extract_text(content) -> str:
+            if isinstance(content, str):
+                return content
+
+            if isinstance(content, list):
+                text_parts = []
+
+                for block in content:
+                    if isinstance(block, dict):
+                        if block.get("type") == "text":
+                            text_parts.append(
+                                block.get("text", "")
+                            )
+
+                return "\n".join(
+                    text_parts
+                )
+
+            return str(content)
+
+        if last_ai:
+
+            # ai_key = (
+            #     _make_idempotency_key(
+            #         "assistant",
+            #         last_ai.content,
+            #     )
+            # )
+
+
+            client.experience(
+
+                scope=CORTEX_SCOPE,
+
+                text=extract_text(last_ai.content),
+
+                role="assistant",
+
+                observed_at=now,
+
+                idempotency_key=f"a-{uuid4()}",
+            )
+
+
+            print(
+                "[CortexDB] Assistant response captured."
+            )
+
+
+    except Exception as e:
+
+        print(
+            "[CortexDB] Capture failed:",
+            repr(e),
+        )
+
+
+    return {}
+
+
+# ============================================================
+# 25. CHAT NODE
+# ============================================================
+
+def chat_node(
+    state: ChatState,
+):
+
+    messages = [SystemMessage(content=SYSTEM_PROMPT.format(TODAY=TODAY))]
+
+
+    # --------------------------------------------------------
+    # Add current-turn messages
+    # --------------------------------------------------------
+
+    messages.extend(state["messages"])
+
+
+    # --------------------------------------------------------
+    # Gemini
+    # --------------------------------------------------------
+
+    response = (llm_with_tools.invoke(messages))
+
+
+    return {"messages": [response]}
+
+
+# ============================================================
+# 26. TOOL NODE
+# ============================================================
+
+tool_node = ToolNode(tools)
+
+
+# ============================================================
+# 27. BUILD LANGGRAPH
+# ============================================================
+
+graph = StateGraph(ChatState)
+
+graph.add_node("recall_memory",recall_memory)
+
+graph.add_node("chat_node",chat_node)
+
+graph.add_node("tools",tool_node)
+
+graph.add_node("capture_memory",capture_memory)
+
+graph.add_edge(START,"recall_memory")
+
+graph.add_edge("recall_memory","chat_node")
+
+graph.add_conditional_edges("chat_node",tools_condition,{"tools": "tools", "__end__": "capture_memory"})
+
+graph.add_edge("tools","chat_node")
+
+graph.add_edge("capture_memory",END)
+
+
+# ============================================================
+# 28. COMPILE
+# ============================================================
+
+chatbot = graph.compile()
+def build_chatbot(checkpointer):
+    """Compile and return the LangGraph chatbot."""
+    return graph.compile(
+        checkpointer=checkpointer
+    )
+
+# ============================================================
+# 29. TERMINAL CHAT
+# ============================================================
+
 if __name__ == "__main__":
-    welcome_message = """
-        ======================================================================
-        📈 Agentic RAG Financial Chatbot | Zerodha Varsity Knowledge Base
-        ======================================================================
-        From university students to corporate professionals and everyday investors—
-        I combine the deep knowledge of all 17 Zerodha Varsity modules with
-        Agentic AI to bring you the best of market intelligence.
 
-        Explore the markets by asking me:
-        • [Live Ticker] What is the current stock price of Tata Motors?
-        • [Breaking News] Give me the latest news on the RBI rate cut.
-        • [Varsity: Finance] How should I structure my retirement portfolio?
-        • [Varsity: Psychology] How do I manage emotions after a big loss?
-        • [Varsity: Options] When should I deploy a Bull Call Spread?
-        ======================================================================
-        """
-    print(welcome_message)
+    print()
+    print("=" * 70)
+    print(
+        "📈 Agentic Financial RAG Chatbot"
+    )
+    print("=" * 70)
 
-    with PostgresSaver.from_conn_string(DB_URI) as checkpointer, PostgresStore.from_conn_string(DB_URI) as store:
+    print(
+        f"LLM       : {MODEL_NAME}"
+    )
+
+    print(
+        "Embedding : "
+        f"{EMBEDDING_MODEL}"
+    )
+
+    print(
+        "Retrieval : Dense + BM25 + RRF"
+    )
+
+    print(
+        "Expansion : Previous + Current + Next"
+    )
+
+    print(
+        "Reranker  : jina-reranker-v3.5"
+    )
+
+    print(
+        "Final K   : 5"
+    )
+
+    print(
+        "Memory    : CortexDB"
+    )
+
+    print(
+        "Short-term memory: DISABLED"
+    )
+
+    print("=" * 70)
+
+
+    with PostgresSaver.from_conn_string(DB_URI) as checkpointer:
         
         checkpointer.setup()
-        store.setup()
-
         
-        chatbot = build_chatbot(checkpointer, store)
+        chatbot = build_chatbot(checkpointer)
 
         
         config = {
             "configurable": {
-                "thread_id": "varsity_session_2026_01",
-                "user_id": "student_001",  
+                "thread_id": "varsity_session_2026_08_24",
+                "user_id": "student_002",  
             }
         }
 
-        print(" Connected to Postgres (Checkpointer + Store). Ready!")
+        print(" Connected to Postgres (Checkpointer +). Ready!")
 
         while True:
             user_input = input("\nYou: ").strip()
@@ -516,7 +1481,82 @@ if __name__ == "__main__":
                     {"messages": [HumanMessage(content=user_input)]},
                     config=config,
                 )
-                print(f"\nAssistant: {result['messages'][-1].content}")
+            #     print(f"\nAssistant: {result['messages'][-1].content}")
+
+            # except Exception as e:
+            #     print(f"\nError: {e}")
+
+
+
+            # ------------------------------------------------
+            # Find final AI response
+            # ------------------------------------------------
+                def extract_text(content) -> str:
+                    if isinstance(content, str):
+                        return content
+
+                    if isinstance(content, list):
+                        text_parts = []
+
+                        for block in content:
+                            if isinstance(block, dict):
+                                if block.get("type") == "text":
+                                    text_parts.append(
+                                        block.get("text", "")
+                                    )
+
+                        return "\n".join(
+                            text_parts
+                        )
+
+                    return str(content)
+                final_response = None
+
+
+                for message in reversed(
+                    result["messages"]
+                ):
+
+                    if (
+
+                        isinstance(
+                            message,
+                            AIMessage,
+                        )
+
+                        and not message.tool_calls
+
+                    ):
+
+                        final_response = extract_text(message.content)
+
+                        break
+
+
+                if final_response:
+
+                    print(
+                        "\nAssistant:"
+                    )
+
+                    print(
+                        final_response
+                    )
+
+                else:
+
+                    print(
+                        "\nAssistant: "
+                        "No final response generated."
+                    )
+
 
             except Exception as e:
-                print(f"\nError: {e}")
+
+                print(
+                    "\nERROR:"
+                )
+
+                print(
+                    repr(e)
+                )
