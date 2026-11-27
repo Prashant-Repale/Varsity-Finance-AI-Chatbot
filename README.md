@@ -199,6 +199,18 @@ streamlit run app.py
 
 Then open **http://localhost:8501** 🎉
 
+### Streamlit Community Cloud
+
+Deploy `app.py` and set the top-level secrets `DATABASE_URL`, `GEMINI_API_KEY`,
+`JINA_API_KEY`, `TAVILY_API_KEY`, `CORTEX_SESSION`, `CORTEX_ACTOR`, and
+`CORTEX_SCOPE`, plus `CORTEXDB_TOKEN` for authentication. Use a PostgreSQL
+connection string that the deployed app can reach.
+
+The app loads the committed `indexes/bm25_index.pkl` for document retrieval. To
+also enable dense retrieval, set `CHROMA_PATH` to the directory containing the
+matching Qwen `varsity_qwen` collection. The bundled `chroma_db/` uses an older
+embedding model and a different set of chunks.
+
 <br>
 
 ## 🔑 Environment Variables
