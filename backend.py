@@ -55,12 +55,10 @@ from datetime import datetime, timezone
 from typing import Annotated, TypedDict
 from langgraph.checkpoint.postgres import PostgresSaver
 import requests
+import streamlit as st
 import yfinance as yf
 from uuid import uuid4
 from dotenv import load_dotenv
-
-from langchain_chroma import Chroma
-from langchain_huggingface import HuggingFaceEmbeddings
 
 from langchain_core.messages import BaseMessage,HumanMessage,AIMessage,SystemMessage
 
@@ -74,8 +72,6 @@ from langgraph.graph.message import add_messages
 
 from langgraph.prebuilt import ToolNode,tools_condition
 
-from sentence_transformers import CrossEncoder
-# import streamlit as st
 from datetime import datetime
 from tavily import TavilyClient
 
@@ -126,11 +122,9 @@ if not CORTEX_SCOPE:
 # 4. PATHS
 # ============================================================
 
-CHROMA_PATH = r"C:/Users/prash/cleaning_md_file/chroma_qwen/chroma_qwen"
-
-BM25_PATH = Path(
-    r"C:/Users/prash/cleaning_md_file/indexes/bm25_index.pkl"
-)
+PROJECT_DIR = Path(__file__).resolve().parent
+BM25_PATH = PROJECT_DIR / "indexes" / "bm25_index.pkl"
+CHROMA_PATH = os.getenv("CHROMA_PATH")
 
 COLLECTION_NAME = "varsity_qwen"
 
@@ -152,37 +146,30 @@ model = ChatGoogleGenerativeAI(
 
 
 # ============================================================
-# 6. QWEN EMBEDDINGS
+# 6–7. OPTIONAL QWEN EMBEDDINGS AND CHROMA
 # ============================================================
 
-print("Loading embedding model...")
+vectorstore = None
+if CHROMA_PATH:
+    chroma_dir = PROJECT_DIR / CHROMA_PATH
+    if not (chroma_dir / "chroma.sqlite3").is_file():
+        raise FileNotFoundError(f"CHROMA_PATH does not contain a Chroma database: {chroma_dir}")
 
-embeddings = HuggingFaceEmbeddings(
-    model_name=EMBEDDING_MODEL,
-    model_kwargs={
-        "device": "cpu"
-    },
-    encode_kwargs={
-        "normalize_embeddings": True
-    },
-)
+    from langchain_chroma import Chroma
+    from langchain_huggingface import HuggingFaceEmbeddings
 
-print("Embedding model loaded.")
-
-
-# ============================================================
-# 7. CHROMA
-# ============================================================
-
-print("Loading Chroma...")
-
-vectorstore = Chroma(
-    collection_name=COLLECTION_NAME,
-    persist_directory=CHROMA_PATH,
-    embedding_function=embeddings,
-)
-
-print("Chroma loaded.")
+    print("Loading Qwen embeddings and Chroma...")
+    embeddings = HuggingFaceEmbeddings(
+        model_name=EMBEDDING_MODEL,
+        model_kwargs={"device": "cpu"},
+        encode_kwargs={"normalize_embeddings": True},
+    )
+    vectorstore = Chroma(
+        collection_name=COLLECTION_NAME,
+        persist_directory=str(chroma_dir),
+        embedding_function=embeddings,
+    )
+    print("Chroma loaded.")
 
 
 # ============================================================
@@ -191,7 +178,7 @@ print("Chroma loaded.")
 
 print("Loading BM25 index...")
 
-with open(BM25_PATH, "rb") as f:
+with BM25_PATH.open("rb") as f:
     bm25_data = pickle.load(f)
 
 bm25 = bm25_data["bm25"]
@@ -254,9 +241,10 @@ def hybrid_search(
     # Dense retrieval
     # --------------------------------------------------------
 
-    dense_results = vectorstore.similarity_search(
-        query,
-        k=dense_k,
+    dense_results = (
+        vectorstore.similarity_search(query, k=dense_k)
+        if vectorstore is not None
+        else []
     )
 
 
